@@ -1,4 +1,4 @@
-﻿<!DOCTYPE html>
+<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
     <meta charset="UTF-8">
@@ -234,6 +234,7 @@ oninput="filterCards()">
         <button class="btn-close" onclick="closeCloudPanel()">✕</button>
         <h2>☁ 云端存储设置</h2>
         <p class="hint">把 Supabase 项目的 URL 和 Publishable Key 填在下面。它们只保存在你自己的浏览器里，不会写进网页代码，也不会随文件提交到 GitHub。</p>
+        <p class="hint">本页地址（登录邮件要跳回的地址）：<span id="cfgPageUrl" style="color:#7fd6ff;word-break:break-all;">—</span>。请在 Supabase 的 Authentication → URL Configuration 里，把 Site URL 与 Redirect URLs 都设成它。</p>
         <input type="text" id="cfgUrl" placeholder="Project URL，形如 https://xxxxxxxx.supabase.co">
         <input type="text" id="cfgKey" placeholder="Publishable Key，sb_publishable_ 开头">
         <label class="opt"><input type="checkbox" id="cfgGuard" checked> 开启「登录后才能修改」保护（推荐）</label>
@@ -282,6 +283,12 @@ create policy "auth_delete" on creatures
         <button class="btn-close" onclick="closeLogin()">✕</button>
         <h2>登录以修改数据</h2>
         <p class="hint">输入邮箱，系统会发送一封含登录链接的邮件；点击邮件里的链接即可完成登录，之后就能添加、编辑、删除生物。</p>
+        <div class="hint" style="background:#0f2b3d;padding:8px 10px;border-radius:6px;margin:8px 0;word-break:break-all;">
+            登录邮件要跳回的页面地址：<br>
+            <span id="loginPageUrl" style="color:#7fd6ff;">—</span><br>
+            <button class="btn" style="padding:4px 8px;font-size:12px;margin-top:6px;" onclick="copyPageUrl()">复制该地址</button>
+            <div style="margin-top:6px;">请在 Supabase 的 <b>Authentication → URL Configuration</b> 里，把 <b>Site URL</b> 与 <b>Redirect URLs</b> 都设成上面这个地址，邮件链接才会跳回来。</div>
+        </div>
         <input type="email" id="loginEmail" placeholder="你的邮箱">
         <button class="btn btn-primary" style="width:100%; margin-top:10px;" onclick="sendLoginLink()">发送登录链接</button>
     </div>
@@ -369,7 +376,7 @@ sendQ()">
     async function pullFromCloud() {
         if (!cloudOk()) { console.log('未配置云端，使用本地数据'); return; }
         const { data, error } = await sbClient.from(TABLE_NAME).select('*').order('id');
-        if (error) { console.warn('云端读取失败，继续用本地缓存：', error.message); return; }
+        if (error) { console.warn('云端读取失败，继续用本地缓存：', error.message, error.code || '', error.status || ''); return; }
         if (data && data.length) {
             creatures = data.map(fromRow);
             localStorage.setItem(STORAGE_KEY, JSON.stringify(creatures));
@@ -396,19 +403,43 @@ sendQ()">
         if (!cloudOk()) { alert('请先在「云端设置」里连接云端'); return; }
         if (!canWrite()) { needLoginHint(); return; }
         const { error } = await sbClient.from(TABLE_NAME).upsert(creatures.map(toRow), { onConflict:'id' });
-        alert(error ? ('导入失败：' + error.message) : ('已把本地 ' + creatures.length + ' 条数据导入云端'));
+        if (!error) { alert('已把本地 ' + creatures.length + ' 条数据导入云端'); return; }
+        let tip = '';
+        if (/row-level security/i.test(error.message || '') || error.code === '42501')
+            tip = '\n\n这是权限（RLS）拒绝：当前请求是「未登录」身份，而建表 SQL 里只允许登录用户写入。请先邮箱登录，或确认已执行建表 SQL 的策略。';
+        else if (/Invalid API key/i.test(error.message || ''))
+            tip = '\n\n密钥无效：与该项目不匹配、复制不全或已在控制台被重置。请重新从 Settings → API Keys 复制 sb_publishable_ 密钥。';
+        alert('导入失败：' + error.message
+              + (error.code   ? '\n错误代码：' + error.code   : '')
+              + (error.status ? '\nHTTP：' + error.status     : '')
+              + tip);
     }
 
     /* ---------- 登录（邮箱一次性链接）---------- */
+    /* 当前页面地址 = 邮件登录要跳回的目标（去掉 #token 与 ?query 片段） */
+    function currentPageUrl() { return location.href.split('#')[0].split('?')[0]; }
+    window.copyPageUrl = () => {
+        const u = currentPageUrl();
+        if (navigator.clipboard) navigator.clipboard.writeText(u).then(
+            () => alert('已复制：\n' + u),
+            () => alert('复制失败，请手动选择复制：\n' + u));
+        else alert('请手动选择复制：\n' + u);
+    };
     async function sendLoginLink() {
         const email = (document.getElementById('loginEmail').value || '').trim();
         if (!email) return alert('请输入邮箱');
         if (!cloudOk()) return alert('请先在「云端设置」里连接云端');
+        const here = currentPageUrl();
+        if (!/^https?:\/\//.test(here) || /localhost|127\.0\.0\.1/.test(here)) {
+            if (!confirm('当前地址：\n' + here + '\n\n这是本机地址，邮件里的链接跳不回来。\n'
+                + '请先把页面发布到 GitHub Pages，用它的公网地址打开后再登录。\n\n仍要发送吗？')) return;
+        }
         const opts = { shouldCreateUser: true };
-        if (location.protocol.indexOf('http') === 0) opts.emailRedirectTo = location.href.split('#')[0];
+        if (/^https?:\/\//.test(here)) opts.emailRedirectTo = here;
         const { error } = await sbClient.auth.signInWithOtp({ email: email, options: opts });
         if (error) return alert('发送失败：' + error.message);
-        alert('登录链接已发送到 ' + email + '，请到邮箱点击链接即可登录。');
+        alert('登录链接已发送到 ' + email + '\n\n请到邮箱点击链接。若链接跳不回本页（例如跳到 localhost），'
+            + '请到 Supabase 的 Authentication → URL Configuration，把 Site URL 与 Redirect URLs 都设成：\n' + here);
         closeLogin();
     }
     async function logout() {
@@ -435,6 +466,8 @@ sendQ()">
         document.getElementById('cfgUrl').value = cfg.url || '';
         document.getElementById('cfgKey').value = cfg.key || '';
         document.getElementById('cfgGuard').checked = cfg.guard !== false;
+        const pu = document.getElementById('cfgPageUrl');
+        if (pu) pu.textContent = currentPageUrl();
         document.getElementById('cloudOverlay').style.display = 'flex';
     };
     window.closeCloudPanel = () => document.getElementById('cloudOverlay').style.display = 'none';
@@ -451,11 +484,54 @@ sendQ()">
         await initCloud();
         alert(cloudOk() ? '配置已保存，已连接云端' : '配置已保存，但连接失败，请检查 URL 与 Key');
     };
+    /* ---------- 直接用 HTTP 探测：能同时拿到状态码与服务器原文 ---------- */
+    async function rawProbe() {
+        const cfg = getCloudConfig();
+        if (!cfg.url || !cfg.key) return { stage:'config' };
+        const url = cfg.url.replace(/\/+$/,'') + '/rest/v1/' + TABLE_NAME + '?select=id&limit=1';
+        let res;
+        try {
+            res = await fetch(url, {
+                headers: { apikey: cfg.key, Authorization: 'Bearer ' + cfg.key, Accept: 'application/json' },
+                cache: 'no-store'
+            });
+        } catch (e) {
+            return { stage:'network', msg: e.message };
+        }
+        let body = '';
+        try { body = await res.text(); } catch (e) {}
+        return { stage:'http', status: res.status, ok: res.ok, body: body };
+    }
     window.testCloud = async () => {
-        if (!cloudOk()) initSupabaseFromConfig();
-        if (!cloudOk()) return alert('尚未配置，请先填写并保存');
-        const { error } = await sbClient.from(TABLE_NAME).select('id', { count:'exact', head:true });
-        alert(error ? ('连接失败：' + error.message) : '连接成功，云端可访问');
+        const r = await rawProbe();
+        if (r.stage === 'config') return alert('尚未配置，请先填写 URL 与 Key 并保存');
+        if (r.stage === 'network')
+            return alert('请求根本没发出去（网络层失败）\n原因：' + r.msg
+                       + '\n\n排查：① URL 必须是 https://项目编号.supabase.co，不要带 /rest/v1 等路径；② 项目是否被暂停；③ 当前网络能否访问该域名。');
+        const lines = ['HTTP 状态码：' + r.status];
+        if (r.ok) {
+            lines.push('✅ 连接成功，云端可读取数据。');
+        } else if (r.status === 404) {
+            lines.push('❌ 表 creatures 不存在或不可访问。');
+            lines.push('→ 请先在 SQL Editor 执行面板里的「建表 SQL」。');
+        } else if (r.status === 401 && /Invalid API key/i.test(r.body)) {
+            lines.push('❌ 密钥无效（Invalid API key）。');
+            lines.push('→ 密钥与该项目不匹配 / 复制不全 / 已被重置，请重新复制 sb_publishable_ 密钥。');
+        } else if (r.status === 401 && /No API key found/i.test(r.body)) {
+            lines.push('❌ 这次请求里根本没带密钥（No API key found in request）。');
+            lines.push('→ 页面发出的请求必然带密钥，所以这条一般只出现在「地址栏直连接口」的测试里，属正常现象；若在页面上出现，请回到面板重新粘贴并保存 Key。');
+        } else if (r.status === 401) {
+            lines.push('❌ 未授权（401），但原因不是无效密钥。');
+            lines.push('→ 多为权限策略（RLS）或表结构问题，请核对建表 SQL 是否已执行。');
+        } else if (r.status === 403) {
+            lines.push('❌ 权限不足（403）：行级安全策略未放行本次读取。');
+        } else if (r.status >= 500) {
+            lines.push('❌ 服务器异常（5xx）：项目很可能被暂停或尚未就绪，请登录控制台恢复。');
+        } else {
+            lines.push('❌ 请求失败。');
+        }
+        lines.push('服务器原文：' + (r.body ? r.body.slice(0, 300) : '(空响应体)'));
+        alert(lines.join('\n'));
     };
     window.doClearCloud = () => {
         if (!confirm('清空本机保存的云端配置？（不会删除云端已有数据）')) return;
@@ -468,7 +544,11 @@ sendQ()">
         const b = document.getElementById('sqlBox');
         b.style.display = (b.style.display === 'none' || !b.style.display) ? 'block' : 'none';
     };
-    window.openLogin = () => document.getElementById('loginOverlay').style.display = 'flex';
+    window.openLogin = () => {
+        const el = document.getElementById('loginPageUrl');
+        if (el) el.textContent = currentPageUrl();
+        document.getElementById('loginOverlay').style.display = 'flex';
+    };
     window.closeLogin = () => document.getElementById('loginOverlay').style.display = 'none';
 
     /* ---------- 界面：状态栏与按钮显隐 ---------- */
