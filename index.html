@@ -490,12 +490,36 @@ false end,
        on conflict (id) do nothing;
 
        -- 生物表：所有人可读；只有「已批准」用户能增 / 改 / 删
-       drop policy if exists "auth_insert" on creatures;
-       drop policy if exists "auth_update" on creatures;
-       drop policy if exists "auth_delete" on creatures;
-       drop policy if exists "approved_insert" on creatures;
-       drop policy if exists "approved_update" on creatures;
-       drop policy if exists "approved_delete" on creatures;
+       -- 【表级授权】这层是「谁有资格碰这张表」，缺了会报 42501（permission denied for 
+
+table creatures）。
+       --   Supabase 建表时通常已自动授予；这里再写一次是幂等的，重复执行没有副作用，保证只
+
+跑 ② 也够用。
+       grant usage on schema public to anon, authenticated;
+       grant select on public.creatures to anon, authenticated;
+       grant insert, update, delete on public.creatures to authenticated;
+
+       -- 【关键·必读】先把 creatures 上的历史策略「全部」删掉再重建。
+       --   最初那份文件的建表 SQL 里留下过一条宽松策略 allow_public_rw（for all using
+
+(true) with check(true)），
+       --   而 PostgreSQL 的多条策略是「或」关系：只要它还在，下面这些审批策略就被完全架空
+
+，
+       --   任何人（甚至没登录的匿名访客）都能增 / 改 / 删——这正是「谁都能改」的根因。
+       --   下面这段兜底清理会删除该表上已有的全部策略（含 allow_public_rw、auth_* 等），再
+
+重建，保证不遗漏。
+       do $$
+       declare p record;
+       begin
+         for p in select policyname from pg_policies
+                  where schemaname = 'public' and tablename = 'creatures' loop
+           execute format('drop policy if exists %I on public.creatures', p.policyname);
+         end loop;
+       end $$;
+       create policy "public_read" on creatures for select using (true);
        create policy "approved_insert" on creatures for insert to authenticated
          with check (public.is_approved(auth.uid()));
        create policy "approved_update" on creatures for update to authenticated
@@ -537,6 +561,36 @@ auth.uid());
        -- drop trigger if exists block_signup on auth.users;
        -- create trigger block_signup before insert on auth.users
        --   for each row execute function public.block_signup();
+
+       -- 【审批自检】执行下面这段，一眼看清审批是否真正生效：
+       --   select 'profiles 表' as 检查项,
+       --          case when to_regclass('public.profiles') is null
+       --               then '⚠ 缺失：未执行 ②，审批不会生效' else '✔ 已存在' end as 结
+
+果
+       --   union all
+       --   select 'creatures 写入策略',
+       --          coalesce((select string_agg(policyname, ', ' order by policyname) from 
+
+pg_policies
+       --                    where schemaname = 'public' and tablename = 'creatures'
+       --                      and cmd in ('INSERT','UPDATE','DELETE','ALL')),
+       --                   '⚠ 无写入策略（写入会被数据库拒绝）')
+       --   union all
+       --   select '管理员数量',
+       --          case when to_regclass('public.profiles') is null then '⚠ 未知'
+       --               else (select count(*)::text from public.profiles where role = 
+
+'admin' and approved) end;
+       -- 期望：profiles 表「✔ 已存在」；写入策略只有 approved_insert / approved_update / 
+
+approved_delete；管理员数量 ≥ 1。
+       -- 若写入策略里出现 allow_public_rw / auth_insert / auth_update / auth_delete，或数
+
+量明显多于 3 条，
+       -- 说明旧策略没被删除。多条策略之间是「或」关系，残留的宽松策略会重新放开权限，必须
+
+重跑 ② 里的策略清理段。
 
        -- 【必做】到 Authentication → Providers → Email 关闭 “Confirm email”：
        -- 内设域名收不到邮件，若开了确认邮件，用户名注册后将无法登录。
@@ -600,22 +654,37 @@ Project URL，例 https://abcdefghijkl.supabase.co
     const cloudOk = () => !!sbClient;
     const isLoggedIn = () => !!currentUser;
 
-    /* ---------- 写入权限：未连云端随便改；开启保护后必须登录，且（启用审批时）需管理员批
+    /* ---------- 写入权限：纯本地随便改；连上云端且开启保护后，必须是「已批准」的用户 
 
-准 ---------- */
+----------
+       安全默认（fail-closed）：审批判定取不到时一律「拒绝写入」，不再降级放行。
+       —— 旧版这里写的是「profiles 表未启用 / 读取失败时，沿用旧规则：登录即可写」，
+          结果没执行建表 SQL ② 的站点会静默变成「人人登录都能改」，审批形同不存在。 */
     function canWrite() {
         if (!cloudOk()) return true;        /// 纯本地模式，随便改
         if (!writeGuardOn) return true;     /// 未开启登录保护
         if (!isLoggedIn()) return false;    /// 已开启保护：必须登录
-        if (profileState === 'ok') return isApproved();   /// 启用审批：必须是「已批准」用
+        return isApproved();                /// 审批判定：只有 profiles 表里 approved=true 
 
-户
-        return true;                        /// profiles 表未启用 / 读取失败时，沿用旧规则
-
-：登录即可写
+才可写；取不到一律拒绝
     }
     function needLoginHint() {
-        if (isLoggedIn() && profileState === 'ok' && !isApproved()) {
+        if (isLoggedIn() && profileState !== 'ok') {
+            alert('审批功能尚未生效，因此当前无法写入数据。\n\n'
+                + '请到 Supabase 控制台 → SQL Editor 执行建表 SQL 的第 ② 部分'
+                + '（profiles 表 + handle_new_user 触发器 + 权限策略），然后刷新本页。\n\n'
+                + '自检：在浏览器控制台执行 checkApproval() 可查看缺哪一项。');
+            return;
+        }
+        if (isLoggedIn() && !myProfile) {
+            alert('profiles 表里没有你的用户档案，无法判定你的权限。\n\n'
+                + '请到 Supabase 控制台执行建表 SQL ② 部分末尾那段「回填语句」'
+                + '（把你的账号补进 profiles，最早注册的那个会成为管理员），或重新注册一个
+
+账号。');
+            return;
+        }
+        if (isLoggedIn() && !isApproved()) {
             alert('你的账号还在「待批准」状态，请让管理员在「用户管理」里批准后再修改数据。
 
 ');
@@ -780,7 +849,18 @@ Providers 里确认 Email 已开启。';
         updateWriteUI();
         await pullFromCloud();
         let okMsg = '登录成功：' + displayName(currentUser);
-        if (profileState === 'ok' && !isApproved())
+        if (profileState !== 'ok')
+            okMsg += '\n\n⚠ 管理员审批尚未生效（未检测到 profiles 表），当前谁都不能修改数
+
+据。\n'
+                  + '请到 Supabase 控制台执行建表 SQL 的 ② 部分，刷新本页后即可启用管理员
+
+审批。\n'
+                  + '（可在浏览器控制台执行 checkApproval() 自检）';
+        else if (!myProfile)
+            okMsg += '\n\n⚠ profiles 表里没有你的用户档案，暂不能修改数据。\n'
+                  + '请执行建表 SQL ② 末尾那段回填语句，或重新注册一个账号。';
+        else if (!isApproved())
             okMsg += '\n\n你的账号是「待批准」状态，管理员批准后才能添加 / 编辑 / 删除数据
 
 。';
@@ -816,15 +896,27 @@ Providers 里确认 Email 已开启。';
             await loadMyProfile();
             updateWriteUI();
             await pullFromCloud();
+            if (profileState !== 'ok')
+                return alert('注册成功：' + name + '\n\n⚠ 但管理员审批尚未生效（未检测到 
+
+profiles 表），当前无法修改数据。\n'
+                           + '请到 Supabase 控制台执行建表 SQL 的 ② 部分（profiles 表 + 触
+
+发器 + 权限策略），刷新本页后重试。');
             if (isAdmin())
                 return alert('注册成功：' + name + '\n\n你是本页第 1 位用户，已自动成为管理
 
 员，可以直接添加 / 编辑 / 删除数据。');
-            if (profileState === 'ok')
-                return alert('注册成功：' + name + '\n\n当前为「待批准」状态，管理员批准后
+            if (!myProfile)
+                return alert('注册成功：' + name + '\n\n⚠ 触发器没有为你建档（profiles 表
 
-才能修改数据。');
-            return alert('注册成功，已自动登录：' + name);
+里没有你的记录）。\n'
+                           + '请确认已执行建表 SQL ② 里的 handle_new_user 触发器与回填语句
+
+。');
+            return alert('注册成功：' + name + '\n\n当前为「待批准」状态，管理员批准后才能
+
+修改数据。');
         }
         alert('注册成功：' + name + '\n\n若登录不了，请到 Supabase 控制台 Authentication → 
 
@@ -972,12 +1064,22 @@ authenticated;');
 
 find the table/i.test(error.message || '')) {
                     profileState = 'missing';
-                    console.warn('未检测到 profiles 表：审批功能未启用，已按「登录即可修改
+                    console.warn('[审批未生效] 未检测到 profiles 表：管理员审批没有启用，当
 
-」的旧规则运行（执行建表 SQL 的 ② 部分即可启用审批）。');
+前任何登录用户都不能写入数据。'
+                               + '请到 Supabase 控制台 → SQL Editor 执行建表 SQL 的 ② 部
+
+分'
+                               + '（profiles 表 + handle_new_user 触发器 + 权限策略），再刷
+
+新本页。'
+                               + '（可在控制台执行 checkApproval() 自检）');
                 } else {
                     profileState = 'error';
-                    console.warn('读取用户资料失败：', error.message);
+                    console.warn('[审批未生效] 读取 profiles 表失败：', error.message,
+                                 '（这多半是表级授权缺失，请执行建表 SQL ② 里的 grant 语句
+
+）');
                 }
                 myProfile = null;
                 return;
@@ -989,6 +1091,65 @@ find the table/i.test(error.message || '')) {
             console.warn('读取用户资料异常：', e && e.message);
         }
     }
+
+    /* ---------- 审批自检：在浏览器控制台执行 checkApproval() ---------- */
+    window.checkApproval = async () => {
+        const out = [];
+        out.push('=== 管理员审批自检 ===');
+        out.push('云端连接：' + (cloudOk() ? '已连接' : '未连接（纯本地模式，审批不参与判定
+
+）'));
+        if (!cloudOk()) { out.push('能否写入：可以（纯本地模式）'); console.log(out.join
+
+('\n')); return out.join('\n'); }
+        out.push('当前登录：' + (isLoggedIn() ? displayName(currentUser) : '未登录'));
+        try {
+            const { error } = await sbClient.from('profiles').select('id').limit(1);
+            if (error) {
+                out.push('profiles 表：⚠ 读取失败 → ' + (error.message || error.code || '
+
+未知错误'));
+                out.push('结论：审批未启用，所有登录用户都不能写入。');
+                out.push('处理：到 Supabase 控制台 → SQL Editor 执行建表 SQL 的 ② 部分，
+
+再刷新本页。');
+            } else {
+                out.push('profiles 表：✔ 已存在');
+                if (isLoggedIn()) {
+                    const { data } = await sbClient.from('profiles')
+                        .select('username,role,approved').eq('id', 
+
+currentUser.id).maybeSingle();
+                    if (!data) out.push('我的档案：⚠ 不存在 → 执行 ② 末尾的回填语句，或
+
+重新注册一个账号');
+                    else out.push('我的档案：' + (data.username || '(无名)')
+                                + ' / 角色 ' + data.role + ' / ' + (data.approved ? '✔ 已
+
+批准' : '⚠ 待批准'));
+                }
+            }
+        } catch (e) {
+            out.push('profiles 表检查异常：' + (e && e.message));
+        }
+        out.push('能否写入：' + (canWrite() ? '✔ 可以' : '✘ 不可以'));
+        out.push('');
+        out.push('附：请到 SQL Editor 执行下面这句，确认 creatures 上没有残留的宽松策略（多
+
+条策略之间是「或」关系）：');
+        out.push("  select policyname, cmd, roles from pg_policies where 
+
+schemaname='public' and tablename='creatures';");
+        out.push('  期望只看到 public_read 与 approved_insert / approved_update / 
+
+approved_delete；');
+        out.push('  若出现 allow_public_rw 或 auth_insert 等，必须重跑建表 SQL ② 里的策略
+
+清理段。');
+        const s = out.join('\n');
+        console.log(s);
+        return s;
+    };
 
     /* ---------- 管理员：用户管理面板 ---------- */
     window.openUsers = async () => {
@@ -1088,7 +1249,17 @@ loadUsers();
         } else if (!isLoggedIn()) {
             el.textContent = '已连接云端 · 只读浏览（登录后可修改）';
             el.className = 'cloud-status';
-        } else if (profileState === 'ok' && !isApproved()) {
+        } else if (profileState !== 'ok') {
+            el.textContent = '已连接云端 · ⚠ 管理员审批未生效（请执行建表 SQL 的 ② 部分
+
+），谁都不能修改';
+            el.className = 'cloud-status warn';
+        } else if (!myProfile) {
+            el.textContent = '已连接云端 · ' + displayName(currentUser) + ' 无用户档案，暂
+
+不可修改';
+            el.className = 'cloud-status warn';
+        } else if (!isApproved()) {
             el.textContent = '已连接云端 · ' + displayName(currentUser) + ' 待管理员批准，
 
 暂不可修改';
@@ -1099,7 +1270,7 @@ loadUsers();
 ';
             el.className = 'cloud-status ok';
         } else {
-            el.textContent = '已连接云端 · 已登录 ' + displayName(currentUser) + '，可修改
+            el.textContent = '已连接云端 · ' + displayName(currentUser) + ' 已批准，可修改
 
 ';
             el.className = 'cloud-status ok';
