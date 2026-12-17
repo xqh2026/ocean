@@ -164,6 +164,22 @@ width:36px; height:36px; margin-left:8px; cursor:pointer; color:#0a1628; font-we
     .cloud-status.ok { color:var(--accent); }
     .cloud-status.warn { color:var(--gold); }
     .hint { color:var(--muted); font-size:0.85rem; line-height:1.65; margin-bottom:10px; }
+    /* ---------- 用户管理（管理员）：列表与标签 ---------- */
+    .user-list { max-height:340px; overflow:auto; margin-top:10px; }
+    .user-row { display:flex; justify-content:space-between; align-items:center; gap:10px;
+                padding:10px 12px; border:1px solid rgba(255,255,255,0.12); border-
+
+radius:10px; margin-bottom:8px; }
+    .user-main { display:flex; align-items:center; gap:8px; flex-wrap:wrap; min-width:0; }
+    .user-main b { word-break:break-all; }
+    .user-tag { font-size:0.75rem; padding:2px 8px; border-radius:10px; background:rgba
+
+(255,255,255,0.12); color:#cfe4f5; white-space:nowrap; }
+    .user-tag.ok { background:rgba(0,212,170,0.25); color:#7ef0d5; }
+    .user-tag.pending { background:rgba(255,200,80,0.22); color:#ffd980; }
+    .user-tag.admin { background:rgba(77,201,246,0.25); color:#a8e6ff; }
+    .user-btns { display:flex; gap:8px; flex-shrink:0; }
+    .user-btns .btn { padding:6px 10px; }
     .opt { display:block; color:var(--muted); font-size:0.9rem; margin:10px 0; 
 
 cursor:pointer; }
@@ -206,6 +222,9 @@ class="stat-label">生活时期</div></div>
         <button class="btn" onclick="toggleSearch()">🔍 搜索</button>
         <button class="btn" onclick="resetData()">↺ 恢复默认</button>
         
+        <button class="btn" id="btnUsers" onclick="openUsers()" style="display:none;">👤 用
+
+户管理</button>
         <button class="btn" id="btnAuth" onclick="onAuthButton()">登录</button>
     </div>
     <div class="cloud-status" id="cloudStatus">本地模式 · 未连接云端</div>
@@ -295,9 +314,24 @@ onclick="doLogin()">登录</button>
 账号</button>
         <p class="hint" style="margin-top:12px; font-size:0.8rem;">用户名只支持字母、数字、
 
-下划线、连字符，长度 3-32 位。若注册后登录不了，请在 Supabase 控制台 Authentication → 
+下划线、连字符，长度 3-32 位。第 1 个注册的账号会自动成为管理员；之后注册的账号需管理员批准
 
-Providers → Email 里关闭 “Confirm email”。</p>
+后才能修改数据。</p>
+    </div>
+</div>
+<div class="modal-overlay" id="usersOverlay" style="display:none;" onclick="if
+
+(event.target===this)closeUsers()">
+    <div class="modal">
+        <button class="btn-close" onclick="closeUsers()">✕</button>
+        <h2>用户管理</h2>
+        <p class="hint">新注册的账号默认为「待批准」，批准后才能添加 / 编辑 / 删除数据。只
+
+有管理员能看到这个面板。</p>
+        <div class="user-list" id="userList">加载中…</div>
+        <button class="btn" style="width:100%; margin-top:10px;" onclick="loadUsers()">↺ 
+
+刷新列表</button>
     </div>
 </div>
 
@@ -320,7 +354,7 @@ sendQ()">
 </div>
 
 <script>
-    /// ========== 云端存储：配置 + 连接 + 登录保护 ==========
+    /// ========== 云端存储：配置 + 连接 + 登录保护 + 管理员审批 ==========
     /// 设计思路：
     ///   ① 页面内置一份「默认云端配置」（DEFAULT_CONFIG，见下方）：任何浏览器 / 设备打开
 
@@ -329,15 +363,13 @@ sendQ()">
     ///   ② Publishable Key 是 Supabase 专供浏览器使用的公开密钥，写进公开页面是官方推荐做
 
 法，
-    ///      安全性由数据库 RLS 策略保证（所有人只读、登录才能写）。切勿把 sb_secret_ / 
+    ///      安全性由数据库 RLS 策略保证（所有人只读、登录且已批准才能写）。切勿把 
 
-service_role 填进来。
-        ///   ③ 云端设置面板已从界面隐藏，配置一律写在下面代码里，访客在页面上看不到任何入
+sb_secret_ / service_role 填进来。
+    ///   ③ 云端设置面板已从界面隐藏，配置一律写在下面代码里，访客在页面上看不到任何入口。
+    ///   ④ 开启「登录后才能修改」后：所有人可浏览，只有用「用户名 + 密码」登录、且已被管
 
-口。
-        ///   ④ 开启「登录后才能修改」后：所有人可浏览，只有用「用户名 + 密码」登录的人才
-
-能添加 / 编辑 / 删除。
+理员批准的账号才能增 / 改 / 删。
     ///   ⑤ 未配置云端时，页面自动降级为纯本地模式（数据存本机浏览器），功能照常可用。
     ///   ⑥ 登录用「用户名 + 密码」：Supabase 只认邮箱登录，页面会把用户名拼成「用户名@内
 
@@ -346,6 +378,13 @@ service_role 填进来。
 
 email”，
     ///      否则内设域名收不到确认邮件，用户名注册后将无法登录。
+    ///   ⑦ 注册审批：第 1 个注册的账号自动成为「管理员 + 已批准」；之后注册的账号一律为「
+
+待批准」，
+    ///      需管理员在页面右上角「用户管理」里批准后才能修改数据。判断依据存在数据库 
+
+profiles 表里，
+    ///      由建表 SQL 中的触发器与 RLS 策略保证，前端改不了、也绕不过。
 
         /* =================【只需改这里】=================
        把下面 url / key 填成你自己的 Supabase 信息，保存上传后：
@@ -356,9 +395,13 @@ email”，
     ================================================= */
 
     /* ============ Supabase 建表 SQL（控制台 → SQL Editor 里执行一次）============
-       drop table if exists creatures cascade;
+       分两部分：① 生物表 creatures   ② 用户资料表 profiles + 自动建档触发器 + 权限策略
+       · 全新搭建：① ② 整段按顺序执行一遍即可。
+       · 已经建好 creatures 且已有数据、只想加上「审批」功能：跳过 ① ，只执行 ② 。
 
-       create table creatures (
+       ---------------------------- ① 生物表 ----------------------------
+       -- drop table if exists creatures cascade;   -- 已有数据时千万别跑这行，会清空整张表
+       create table if not exists creatures (
          id bigint primary key,
          name text not null,
          period text,
@@ -369,30 +412,132 @@ email”，
          updated_at timestamptz default now()
        );
 
-       -- 【关键】表级授权：只写 RLS 策略不够，还必须先把表权限授给 anon / authenticated
        grant usage on schema public to anon, authenticated;
-       grant select on public.creatures to anon, authenticated;
-       grant insert, update, delete on public.creatures to authenticated;
+       grant select on public.creatures to anon, authenticated;                  -- 所有人
 
-       -- 开启行级安全
+可读
+       grant insert, update, delete on public.creatures to authenticated;        -- 登录后
+
+才可能写，真正的门槛见 ② 的策略
+
        alter table creatures enable row level security;
+       drop policy if exists "public_read" on creatures;
+       create policy "public_read" on creatures for select using (true);
 
-       -- 所有人可读
-       create policy "public_read" on creatures
-         for select using (true);
+       ------------------- ② 用户资料表 profiles（审批用） -------------------
+       create table if not exists profiles (
+         id uuid primary key references auth.users(id) on delete cascade,
+         username text,
+         role text not null default 'user',           -- admin / user
+         approved boolean not null default false,      -- 是否已获管理员批准
+         created_at timestamptz default now()
+       );
+       grant usage on schema public to authenticated;
+       grant select, update, delete on public.profiles to authenticated;           -- 只给
 
-       -- 仅登录用户可增 / 改 / 删
-       create policy "auth_insert" on creatures
-         for insert to authenticated with check (true);
-       create policy "auth_update" on creatures
-         for update to authenticated using (true) with check (true);
-       create policy "auth_delete" on creatures
-         for delete to authenticated using (true);
+登录用户，anon 读不到用户名单
 
-       -- 登录方式：页面用「用户名 + 密码」注册 / 登录，内部会映射成「用户名@内设域名」走 
+       -- 新注册自动建档：第 1 个注册者 = 管理员 + 已批准；其余 = 普通用户 + 待批准
+       create or replace function public.handle_new_user()
+       returns trigger language plpgsql security definer set search_path = public as $$
+       declare cnt int;
+       begin
+         perform pg_advisory_xact_lock(918273645);        -- 串行化，避免并发注册抢管理员
+         select count(*) into cnt from public.profiles;
+         insert into public.profiles (id, username, role, approved)
+         values (new.id,
+                 coalesce(new.raw_user_meta_data->>'username', split_part(new.email, '@', 
 
-Supabase 邮箱密码通道，
-       -- 注册出来的用户属于 authenticated 角色。
+1)),
+                 case when cnt = 0 then 'admin' else 'user' end,
+                 case when cnt = 0 then true   else false end)
+         on conflict (id) do nothing;
+         return new;
+       end $$;
+
+       drop trigger if exists on_auth_user_created on auth.users;
+       create trigger on_auth_user_created after insert on auth.users
+         for each row execute function public.handle_new_user();
+
+       -- 判断函数：security definer 可绕过 profiles 自身 RLS，避免策略递归
+       create or replace function public.is_admin(uid uuid)
+       returns boolean language sql security definer stable set search_path = public as $$
+         select exists(select 1 from public.profiles where id = uid and role = 'admin' and 
+
+approved);
+       $$;
+       create or replace function public.is_approved(uid uuid)
+       returns boolean language sql security definer stable set search_path = public as $$
+         select exists(select 1 from public.profiles where id = uid and approved);
+       $$;
+
+       -- 把「本次改造之前就已注册」的老账号补进 profiles：最早的为管理员且已批准，其余待批
+
+准
+       insert into public.profiles (id, username, role, approved, created_at)
+       select u.id,
+              coalesce(u.raw_user_meta_data->>'username', split_part(u.email, '@', 1)),
+              case when row_number() over (order by u.created_at) = 1 then 'admin' else 
+
+'user' end,
+              case when row_number() over (order by u.created_at) = 1 then true   else 
+
+false end,
+              u.created_at
+       from auth.users u
+       left join public.profiles p on p.id = u.id
+       where p.id is null
+       on conflict (id) do nothing;
+
+       -- 生物表：所有人可读；只有「已批准」用户能增 / 改 / 删
+       drop policy if exists "auth_insert" on creatures;
+       drop policy if exists "auth_update" on creatures;
+       drop policy if exists "auth_delete" on creatures;
+       drop policy if exists "approved_insert" on creatures;
+       drop policy if exists "approved_update" on creatures;
+       drop policy if exists "approved_delete" on creatures;
+       create policy "approved_insert" on creatures for insert to authenticated
+         with check (public.is_approved(auth.uid()));
+       create policy "approved_update" on creatures for update to authenticated
+         using (public.is_approved(auth.uid())) with check (public.is_approved(auth.uid
+
+()));
+       create policy "approved_delete" on creatures for delete to authenticated
+         using (public.is_approved(auth.uid()));
+
+       -- profiles 表：本人可读自己；管理员可读全部、可批准 / 改角色 / 删除；不开放自助插入
+
+（建档只由触发器完成）
+       alter table profiles enable row level security;
+       drop policy if exists "self_read"    on profiles;
+       drop policy if exists "admin_read"   on profiles;
+       drop policy if exists "admin_update" on profiles;
+       drop policy if exists "admin_delete" on profiles;
+       create policy "self_read"    on profiles for select to authenticated using (id = 
+
+auth.uid());
+       create policy "admin_read"   on profiles for select to authenticated using 
+
+(public.is_admin(auth.uid()));
+       create policy "admin_update" on profiles for update to authenticated
+         using (public.is_admin(auth.uid())) with check (true);
+       create policy "admin_delete" on profiles for delete to authenticated
+         using (public.is_admin(auth.uid()));
+
+       -- 【可选】若想「只有第 1 个人能注册」、其余一律注册不了：把下段取消注释后执行一次。
+       --   想恢复自助注册，执行：drop trigger if exists block_signup on auth.users;
+       -- create or replace function public.block_signup() returns trigger
+       -- language plpgsql security definer set search_path = public as $$
+       -- begin
+       --   if (select count(*) from public.profiles) > 0 then
+       --     raise exception '本页已关闭自助注册，请联系管理员';
+       --   end if;
+       --   return new;
+       -- end $$;
+       -- drop trigger if exists block_signup on auth.users;
+       -- create trigger block_signup before insert on auth.users
+       --   for each row execute function public.block_signup();
+
        -- 【必做】到 Authentication → Providers → Email 关闭 “Confirm email”：
        -- 内设域名收不到邮件，若开了确认邮件，用户名注册后将无法登录。
     ============================================================================== */
@@ -410,6 +555,12 @@ Project URL，例 https://abcdefghijkl.supabase.co
 
 @deepsea.local」交给 Supabase，
                                       /// 只影响登录、不影响页面展示，一般不用改
+        /// 说明：是否需要「管理员批准」由数据库 profiles 表决定（见上方建表 SQL），不在这
+
+里配置；
+        ///       页面会自动识别——第 1 个注册者成为管理员，其余新账号待批准，管理员在「用
+
+户管理」里批准。
     };
 
         const CFG_KEY    = 'ocean_cloud_config_v1';   /// 旧版面板遗留的本机配置键（启动时
@@ -449,14 +600,28 @@ Project URL，例 https://abcdefghijkl.supabase.co
     const cloudOk = () => !!sbClient;
     const isLoggedIn = () => !!currentUser;
 
-    /* ---------- 写入权限：未连云端随便改；开启保护后必须登录 ---------- */
+    /* ---------- 写入权限：未连云端随便改；开启保护后必须登录，且（启用审批时）需管理员批
+
+准 ---------- */
     function canWrite() {
-        if (!cloudOk()) return true;
-        if (!writeGuardOn) return true;
-        return isLoggedIn();
+        if (!cloudOk()) return true;        /// 纯本地模式，随便改
+        if (!writeGuardOn) return true;     /// 未开启登录保护
+        if (!isLoggedIn()) return false;    /// 已开启保护：必须登录
+        if (profileState === 'ok') return isApproved();   /// 启用审批：必须是「已批准」用
+
+户
+        return true;                        /// profiles 表未启用 / 读取失败时，沿用旧规则
+
+：登录即可写
     }
     function needLoginHint() {
-                alert('请先登录（用户名 + 密码）后再修改数据。');
+        if (isLoggedIn() && profileState === 'ok' && !isApproved()) {
+            alert('你的账号还在「待批准」状态，请让管理员在「用户管理」里批准后再修改数据。
+
+');
+            return;
+        }
+        alert('请先登录（用户名 + 密码）后再修改数据。');
         openLogin();
     }
 
@@ -481,7 +646,21 @@ error.code || '', error.status || ''); return; }
             console.log('已从云端同步', creatures.length, '条记录');
         }
     }
-    let _syncTimer = null;
+    let _syncTimer = null, _syncWarned = false;
+    function cloudWriteTip(error) {        /// 写入被拒时给出人话解释
+        if (error && error.code === '42501' && isLoggedIn() && profileState === 'ok' && !
+
+isApproved()) {
+            if (!_syncWarned) {
+                _syncWarned = true;
+                alert('云端写入被拒绝：你的账号还在「待批准」状态，请让管理员在「用户管理」
+
+里批准后再修改。\n（本次改动已保存在本机浏览器）');
+            }
+            return true;
+        }
+        return false;
+    }
     function queueCloudSync(data) {
         if (!cloudOk() || !canWrite()) return;
         clearTimeout(_syncTimer);
@@ -489,13 +668,17 @@ error.code || '', error.status || ''); return; }
             const { error } = await sbClient.from(TABLE_NAME).upsert(data.map(toRow), { 
 
 onConflict:'id' });
-            if (error) console.error('云端同步失败：', error.message);
+            if (error) { console.error('云端同步失败：', error.message); cloudWriteTip
+
+(error); }
         }, 600);
     }
     async function syncDelete(id) {
         if (!cloudOk() || !canWrite()) return;
         const { error } = await sbClient.from(TABLE_NAME).delete().eq('id', id);
-        if (error) console.error('云端删除失败：', error.message);
+        if (error) { console.error('云端删除失败：', error.message); cloudWriteTip(error); 
+
+}
     }
     async function pushLocalToCloud() {
         if (!cloudOk()) { alert('尚未配置云端连接：请在页面源码顶部的 DEFAULT_CONFIG 里填好 
@@ -507,10 +690,16 @@ url 与 key'); return; }
 onConflict:'id' });
         if (!error) { alert('已把本地 ' + creatures.length + ' 条数据导入云端'); return; }
         let tip = '';
-        if (/row-level security/i.test(error.message || '') || error.code === '42501')
-            tip = '\n\n这是权限（RLS）拒绝：当前请求是「未登录」身份，而建表 SQL 里只允许登
+        if (error.code === '42501' && isLoggedIn() && profileState === 'ok' && !isApproved
 
-录用户写入。请先邮箱登录，或确认已执行建表 SQL 的策略。';
+())
+            tip = '\n\n你的账号是「待批准」状态：请让管理员在「用户管理」里批准你，之后就能
+
+写入云端。';
+        else if (/row-level security/i.test(error.message || '') || error.code === '42501')
+            tip = '\n\n这是权限（RLS）拒绝：当前身份没有写入资格。请先登录；若已登录且启用
+
+审批，需管理员批准；并确认已执行建表 SQL 的策略。';
         else if (/Invalid API key/i.test(error.message || ''))
             tip = '\n\n密钥无效：与该项目不匹配、复制不全或已在控制台被重置。请重新从 
 
@@ -587,9 +776,16 @@ Providers 里确认 Email 已开启。';
         }
         currentUser = (data && data.user) ? data.user : null;
         closeLogin();
+        await loadMyProfile();
         updateWriteUI();
         await pullFromCloud();
-        alert('登录成功：' + displayName(currentUser));
+        let okMsg = '登录成功：' + displayName(currentUser);
+        if (profileState === 'ok' && !isApproved())
+            okMsg += '\n\n你的账号是「待批准」状态，管理员批准后才能添加 / 编辑 / 删除数据
+
+。';
+        else if (isAdmin()) okMsg += '（管理员）';
+        alert(okMsg);
     }
 
     async function doSignUp() {
@@ -617,8 +813,17 @@ Providers 里确认 Email 已开启。';
         if (data && data.session) {
             currentUser = data.user;
             closeLogin();
+            await loadMyProfile();
             updateWriteUI();
             await pullFromCloud();
+            if (isAdmin())
+                return alert('注册成功：' + name + '\n\n你是本页第 1 位用户，已自动成为管理
+
+员，可以直接添加 / 编辑 / 删除数据。');
+            if (profileState === 'ok')
+                return alert('注册成功：' + name + '\n\n当前为「待批准」状态，管理员批准后
+
+才能修改数据。');
             return alert('注册成功，已自动登录：' + name);
         }
         alert('注册成功：' + name + '\n\n若登录不了，请到 Supabase 控制台 Authentication → 
@@ -643,8 +848,9 @@ Providers → Email 里关闭 “Confirm email”，然后直接点「登录」�
     };
     function bindAuth() {
         if (!cloudOk()) return;
-        sbClient.auth.onAuthStateChange((_evt, session) => {
+        sbClient.auth.onAuthStateChange(async (_evt, session) => {
             currentUser = (session && session.user) ? session.user : null;
+            await loadMyProfile();
             updateWriteUI();
             if (currentUser) setTimeout(pullFromCloud, 0);
         });
@@ -735,6 +941,140 @@ authenticated;');
 
 'none';
 
+    /* ---------- 用户资料 + 管理员审批（判定依据全部来自数据库，前端只负责展示与提交） 
+
+---------- */
+    let myProfile = null;        /// 当前用户的资料行 { username, role, approved }
+    let profileState = 'none';   /// none=未登录/未加载  ok=已取到  missing=profiles 表不存
+
+在  error=其他错误
+
+    const isAdmin    = () => profileState === 'ok' && !!myProfile && myProfile.role === 
+
+'admin' && !!myProfile.approved;
+    const isApproved = () => profileState === 'ok' && !!myProfile && !!myProfile.approved;
+
+    function esc(s) {
+        return String(s == null ? '' : s).replace(/[&<>"']/g, c =>
+            ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[c]));
+    }
+
+    async function loadMyProfile() {
+        if (!cloudOk() || !currentUser) { myProfile = null; profileState = 'none'; return; 
+
+}
+        try {
+            const { data, error } = await sbClient.from('profiles')
+                .select('username,role,approved').eq('id', currentUser.id).maybeSingle();
+            if (error) {
+                const code = error.code || '';
+                if (code === '42P01' || code === 'PGRST205' || /does not exist|Could not 
+
+find the table/i.test(error.message || '')) {
+                    profileState = 'missing';
+                    console.warn('未检测到 profiles 表：审批功能未启用，已按「登录即可修改
+
+」的旧规则运行（执行建表 SQL 的 ② 部分即可启用审批）。');
+                } else {
+                    profileState = 'error';
+                    console.warn('读取用户资料失败：', error.message);
+                }
+                myProfile = null;
+                return;
+            }
+            myProfile = data || null;
+            profileState = 'ok';
+        } catch (e) {
+            profileState = 'error'; myProfile = null;
+            console.warn('读取用户资料异常：', e && e.message);
+        }
+    }
+
+    /* ---------- 管理员：用户管理面板 ---------- */
+    window.openUsers = async () => {
+        if (!isAdmin()) return alert('只有管理员可以管理用户。');
+        document.getElementById('usersOverlay').style.display = 'flex';
+        await loadUsers();
+    };
+    window.closeUsers = () => document.getElementById('usersOverlay').style.display = 
+
+'none';
+
+    async function loadUsers() {
+        const box = document.getElementById('userList');
+        if (!box) return;
+        if (!isAdmin()) { box.textContent = '只有管理员可以查看用户列表。'; return; }
+        box.textContent = '加载中…';
+        const { data, error } = await sbClient.from('profiles')
+            .select('id,username,role,approved,created_at').order('created_at', { 
+
+ascending: true });
+        if (error) { box.textContent = '读取用户列表失败：' + error.message; return; }
+        if (!data || !data.length) { box.textContent = '还没有用户记录。'; return; }
+        box.innerHTML = data.map(u => {
+            const uname = esc(u.username || String(u.id).slice(0, 8));
+            const isMe  = !!(currentUser && u.id === currentUser.id);
+            return '<div class="user-row">'
+              +   '<div class="user-main"><b>' + uname + (isMe ? '（我）' : '') + '</b>'
+              +     '<span class="user-tag ' + (u.approved ? 'ok' : 'pending') + '">' + 
+
+(u.approved ? '已批准' : '待批准') + '</span>'
+              +     (u.role === 'admin' ? '<span class="user-tag admin">管理员</span>' : 
+
+'')
+              +   '</div>'
+              +   '<div class="user-btns">'
+              +     (u.approved
+                      ? '<button class="btn" onclick="setApproved(\'' + u.id + '\', 
+
+false)">取消批准</button>'
+                      : '<button class="btn btn-primary" onclick="setApproved(\'' + u.id + 
+
+'\', true)">批准</button>')
+              +     (u.role === 'admin'
+                      ? '<button class="btn" onclick="setRole(\'' + u.id + '\', \'user\')">
+
+取消管理员</button>'
+                      : '<button class="btn" onclick="setRole(\'' + u.id + '\', \'admin
+
+\')">设为管理员</button>')
+              +   '</div>'
+              + '</div>';
+        }).join('');
+    }
+    window.loadUsers = loadUsers;
+
+    window.setApproved = async (id, ok) => {
+        if (!isAdmin()) return alert('只有管理员可以操作。');
+        if (currentUser && id === currentUser.id && !ok && !confirm('取消批准后，你自己将不
+
+能再修改数据。确定吗？')) return;
+        const { error } = await sbClient.from('profiles').update({ approved: ok }).eq('id', 
+
+id);
+        if (error) return alert('操作失败：' + error.message);
+        if (currentUser && id === currentUser.id) await loadMyProfile();
+        updateWriteUI();
+        if (document.getElementById('usersOverlay').style.display !== 'none') await 
+
+loadUsers();
+    };
+    window.setRole = async (id, role) => {
+        if (!isAdmin()) return alert('只有管理员可以操作。');
+        if (currentUser && id === currentUser.id && role !== 'admin' && !confirm('取消自己
+
+的管理员身份后将无法再管理用户。确定吗？')) return;
+        const { error } = await sbClient.from('profiles').update({ role: role }).eq('id', 
+
+id);
+        if (error) return alert('操作失败：' + error.message);
+        if (currentUser && id === currentUser.id) await loadMyProfile();
+        updateWriteUI();
+        if (document.getElementById('usersOverlay').style.display !== 'none') await 
+
+loadUsers();
+    };
+
     /* ---------- 界面：状态栏与按钮显隐 ---------- */
     function updateCloudStatus() {
         const el = document.getElementById('cloudStatus');
@@ -742,17 +1082,27 @@ authenticated;');
         if (!cloudOk()) {
             el.textContent = '本地模式 · 未连接云端，数据只存本机浏览器';
             el.className = 'cloud-status warn';
-        } else if (writeGuardOn && !isLoggedIn()) {
+        } else if (!writeGuardOn) {
+            el.textContent = '已连接云端 · 未开启登录保护，任何人可修改';
+            el.className = 'cloud-status';
+        } else if (!isLoggedIn()) {
             el.textContent = '已连接云端 · 只读浏览（登录后可修改）';
             el.className = 'cloud-status';
-        } else if (writeGuardOn && isLoggedIn()) {
-            el.textContent = '已连接云端 · 已登录 ' + displayName(currentUser) + '，可修改
+        } else if (profileState === 'ok' && !isApproved()) {
+            el.textContent = '已连接云端 · ' + displayName(currentUser) + ' 待管理员批准，
+
+暂不可修改';
+            el.className = 'cloud-status warn';
+        } else if (isAdmin()) {
+            el.textContent = '已连接云端 · 管理员 ' + displayName(currentUser) + '，可修改
 
 ';
             el.className = 'cloud-status ok';
         } else {
-            el.textContent = '已连接云端 · 未开启登录保护，任何人可修改';
-            el.className = 'cloud-status';
+            el.textContent = '已连接云端 · 已登录 ' + displayName(currentUser) + '，可修改
+
+';
+            el.className = 'cloud-status ok';
         }
     }
     function updateWriteUI() {
@@ -764,6 +1114,8 @@ authenticated;');
 {
             s.style.display = ok ? '' : 'none';
         });
+        const ub = document.getElementById('btnUsers');
+        if (ub) ub.style.display = isAdmin() ? '' : 'none';
         const ab = document.getElementById('btnAuth');
         if (ab) ab.textContent = isLoggedIn() ? '退出登录' : '登录';
         updateCloudStatus();
@@ -782,6 +1134,7 @@ authenticated;');
                     const { data } = await sbClient.auth.getSession();
                     currentUser = (data && data.session) ? data.session.user : null;
                 } catch (e) {}
+                await loadMyProfile();
                 bindAuth();
                 await pullFromCloud();
                 startAutoSync();
